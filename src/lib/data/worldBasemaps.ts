@@ -89,6 +89,16 @@ const FALLBACK = [
   { fill: "#8B5A9E", stroke: "#6A4478" },
 ];
 
+// Compacts a political name for an on-map label, e.g. "Emirate of Córdoba" ->
+// "Córdoba", "Khanate of the Golden Horde" -> "Golden Horde".
+export function shortenEmpireName(name: string): string {
+  let n = name.trim();
+  n = n.replace(/^(Emirate|Sultanate|Kingdom|Khanate|Caliphate|Empire|Dynasty)\s+of\s+the\s+/i, "");
+  n = n.replace(/^(Emirate|Sultanate|Kingdom|Khanate|Caliphate|Empire|Dynasty)\s+of\s+/i, "");
+  n = n.replace(/\s+(Caliphate|Emirate|Empire|Dynasty|Sultanate|Khanate|Emirates|dynasty)$/i, "");
+  return n.trim() || name;
+}
+
 export function islamicEmpireColor(name: string): { fill: string; stroke: string } {
   for (const p of PINNED) {
     if (p.match.test(name)) return { fill: p.fill, stroke: p.stroke };

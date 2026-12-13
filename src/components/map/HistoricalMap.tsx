@@ -16,6 +16,7 @@ import {
   loadWorldBasemap,
   nearestBasemapYear,
   islamicEmpireColor,
+  shortenEmpireName,
   type WorldFeature,
 } from "@/lib/data/worldBasemaps";
 import { MapControls, HISTORICAL_REGIONS, HistoricalRegion, BasemapStyle } from "./MapControls";
@@ -560,18 +561,22 @@ export function HistoricalMap({
       );
       elements.push(islamicLayer);
 
-      // Permanent empire-name labels at each Islamic feature's centroid.
+      // Permanent empire-name labels at each Islamic feature's centroid. Skip
+      // very small polygons so clustered micro-states don't overprint.
       islamicLayer.eachLayer((featureLayer: any) => {
         const name = (featureLayer.feature?.properties as WorldFeature["properties"])?.name;
         if (!name || typeof featureLayer.getBounds !== "function") return;
+        const b = featureLayer.getBounds();
+        const spanLat = Math.abs(b.getNorth() - b.getSouth());
+        const spanLng = Math.abs(b.getEast() - b.getWest());
+        if (spanLat * spanLng < 4) return; // ~small emirate threshold
         const c = islamicEmpireColor(name);
-        const center = featureLayer.getBounds().getCenter();
-        const labelMarker = L.marker(center, {
+        const labelMarker = L.marker(b.getCenter(), {
           pane: "labelsPane",
           interactive: false,
           icon: L.divIcon({
             className: "territory-empire-label",
-            html: `<span style="--empire-ink:${c.stroke}">${name}</span>`,
+            html: `<span style="--empire-ink:${c.stroke}">${shortenEmpireName(name)}</span>`,
             iconSize: [0, 0],
           }),
         });
