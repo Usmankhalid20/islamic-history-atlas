@@ -145,7 +145,7 @@ function AtlasExplorerContent({ initialYear }: AtlasExplorerProps) {
   const [isDiscrepancyModalOpen, setIsDiscrepancyModalOpen] = useState<boolean>(false);
   const [copiedShareLink, setCopiedShareLink] = useState<boolean>(false);
   const [isTheaterMode, setIsTheaterMode] = useState<boolean>(false);
-  const [territoryOpacity, setTerritoryOpacity] = useState<number>(0.5);
+  const [territoryOpacity, setTerritoryOpacity] = useState<number>(0.62);
   const [showShiftDetails, setShowShiftDetails] = useState<boolean>(false);
 
   // Sync state from URL parameters on initial mount

@@ -11,6 +11,14 @@ import type { HistoricalDiscrepancy } from "@/lib/data/discrepanciesSeed";
 import type { HistoricalCity } from "@/lib/data/historicalCitiesSeed";
 import { HISTORICAL_CITIES } from "@/lib/data/historicalCitiesSeed";
 import { getBattleById } from "@/lib/data/historicalBattlesSeed";
+import { initialPolities } from "@/lib/data/historicalSeed";
+import {
+  loadWorldBasemap,
+  nearestBasemapYear,
+  islamicEmpireColor,
+  shortenEmpireName,
+  type WorldFeature,
+} from "@/lib/data/worldBasemaps";
 import { MapControls, HISTORICAL_REGIONS, HistoricalRegion, BasemapStyle } from "./MapControls";
 import { MapLegend } from "./MapLegend";
 import { MapLayerControl } from "./MapLayerControl";
@@ -84,6 +92,54 @@ export const POLITY_COLORS: Record<string, { fill: string; stroke: string }> = {
 };
 
 const DEFAULT_STYLE = { fill: "#64748B", stroke: "#475569" };
+
+// Lookup: polityId -> short empire name for on-map territorial labels.
+const POLITY_NAME_LOOKUP: Record<string, string> = Object.fromEntries(
+  initialPolities.map((p) => [p.id, (p.canonicalName || "").replace(/\s*\(.*?\)\s*/g, "").trim()])
+);
+
+function empireLabel(polityId: string): string {
+  return POLITY_NAME_LOOKUP[polityId] || "";
+}
+
+/**
+ * Computes the geographic bounds [[minLat,minLng],[maxLat,maxLng]] covering a set
+ * of territory polygons (GeoJSON coordinates are [lng, lat]). Returns null if empty.
+ */
+function computeTerritoryBounds(
+  territories: TerritoryPeriodRecord[]
+): [[number, number], [number, number]] | null {
+  let minLat = Infinity;
+  let minLng = Infinity;
+  let maxLat = -Infinity;
+  let maxLng = -Infinity;
+
+  const visitRing = (ring: unknown) => {
+    if (!Array.isArray(ring)) return;
+    for (const pt of ring) {
+      if (Array.isArray(pt) && typeof pt[0] === "number" && typeof pt[1] === "number") {
+        const [lng, lat] = pt as [number, number];
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+        if (lng < minLng) minLng = lng;
+        if (lng > maxLng) maxLng = lng;
+      } else {
+        visitRing(pt);
+      }
+    }
+  };
+
+  for (const t of territories) {
+    const geom = t.geometryGeojson as { type?: string; coordinates?: unknown };
+    if (geom && geom.coordinates) visitRing(geom.coordinates);
+  }
+
+  if (minLat === Infinity) return null;
+  return [
+    [minLat, minLng],
+    [maxLat, maxLng],
+  ];
+}
 
 const BASEMAP_CONFIGS: Record<
   BasemapStyle,
@@ -260,6 +316,8 @@ export function HistoricalMap({
 
   // Layer groups refs
   const geoJsonLayerRef = useRef<LeafletGeoJSON | null>(null);
+  const worldLayerRef = useRef<LayerGroup | null>(null);
+  const fittedBasemapYearRef = useRef<number>(-1);
   const eventsLayerRef = useRef<LayerGroup | null>(null);
   const routesLayerRef = useRef<LayerGroup | null>(null);
   const monumentsLayerRef = useRef<LayerGroup | null>(null);
@@ -288,6 +346,10 @@ export function HistoricalMap({
       });
 
       // Create dedicated panes with deterministic stacking order to prevent SVG/marker click hijacking
+      map.createPane("worldPane");
+      const worldPane = map.getPane("worldPane");
+      if (worldPane) worldPane.style.zIndex = "400";
+
       map.createPane("territoriesPane");
       const terPane = map.getPane("territoriesPane");
       if (terPane) terPane.style.zIndex = "410";
@@ -432,6 +494,121 @@ export function HistoricalMap({
     }
   }, [mapInstance, isTheaterMode]);
 
+  // Update full-extent historical empire layer (real boundaries per era)
+  useEffect(() => {
+    let cancelled = false;
+
+    async function updateWorldEmpires() {
+      const map = mapInstance;
+      if (!map) return;
+
+      const L = await import("leaflet");
+      const data = await loadWorldBasemap(selectedYear);
+      if (cancelled || !map) return;
+
+      if (worldLayerRef.current) {
+        map.removeLayer(worldLayerRef.current);
+        worldLayerRef.current = null;
+      }
+
+      if (!showTerritories || !data) return;
+
+      const elements: any[] = [];
+
+      // Neutral context polities (non-Islamic) — faint so they frame the region
+      // without competing with the highlighted empires.
+      const contextFeatures = data.features.filter((f) => !f.properties.islamic);
+      if (contextFeatures.length > 0) {
+        const contextLayer = L.geoJSON(
+          { type: "FeatureCollection", features: contextFeatures } as any,
+          {
+            pane: "worldPane",
+            interactive: false,
+            style: {
+              fillColor: "#CFC8BC",
+              fillOpacity: 0.18,
+              color: "#B3A999",
+              weight: 0.6,
+              opacity: 0.6,
+            },
+          }
+        );
+        elements.push(contextLayer);
+      }
+
+      // Islamic empires — full extent, colored, labeled.
+      const islamicFeatures = data.features.filter((f) => f.properties.islamic);
+      const islamicLayer = L.geoJSON(
+        { type: "FeatureCollection", features: islamicFeatures } as any,
+        {
+          pane: "worldPane",
+          interactive: false,
+          style: (feature) => {
+            const name = (feature?.properties as WorldFeature["properties"]).name;
+            const c = islamicEmpireColor(name);
+            const dim =
+              Boolean(selectedPolityId) &&
+              !name.toLowerCase().includes((empireLabel(selectedPolityId || "") || "###").toLowerCase());
+            return {
+              fillColor: c.fill,
+              fillOpacity: dim ? 0.14 : Math.min(0.9, territoryOpacity),
+              color: c.stroke,
+              weight: 1.4,
+              opacity: 0.9,
+            };
+          },
+        }
+      );
+      elements.push(islamicLayer);
+
+      // Permanent empire-name labels at each Islamic feature's centroid. Skip
+      // very small polygons so clustered micro-states don't overprint.
+      islamicLayer.eachLayer((featureLayer: any) => {
+        const name = (featureLayer.feature?.properties as WorldFeature["properties"])?.name;
+        if (!name || typeof featureLayer.getBounds !== "function") return;
+        const b = featureLayer.getBounds();
+        const spanLat = Math.abs(b.getNorth() - b.getSouth());
+        const spanLng = Math.abs(b.getEast() - b.getWest());
+        if (spanLat * spanLng < 4) return; // ~small emirate threshold
+        const c = islamicEmpireColor(name);
+        const labelMarker = L.marker(b.getCenter(), {
+          pane: "labelsPane",
+          interactive: false,
+          icon: L.divIcon({
+            className: "territory-empire-label",
+            html: `<span style="--empire-ink:${c.stroke}">${shortenEmpireName(name)}</span>`,
+            iconSize: [0, 0],
+          }),
+        });
+        elements.push(labelMarker);
+      });
+
+      const group = L.layerGroup(elements);
+      group.addTo(map);
+      worldLayerRef.current = group;
+
+      // Re-frame the viewport on the empires when the era snapshot changes.
+      const snapYear = nearestBasemapYear(selectedYear);
+      if (snapYear !== fittedBasemapYearRef.current) {
+        try {
+          const focus = islamicFeatures.length > 0 ? islamicLayer : (elements[0] as any);
+          const bounds = focus?.getBounds?.();
+          if (bounds && bounds.isValid()) {
+            map.flyToBounds(bounds, { padding: [40, 40], maxZoom: 6, duration: 0.8 });
+          }
+        } catch {
+          /* ignore fit errors */
+        }
+        fittedBasemapYearRef.current = snapYear;
+      }
+    }
+
+    updateWorldEmpires();
+    return () => {
+      cancelled = true;
+    };
+  }, [mapInstance, selectedYear, showTerritories, territoryOpacity, selectedPolityId]);
+
   // Update GeoJSON territory layer
   useEffect(() => {
     async function updateLayers() {
@@ -461,23 +638,15 @@ export function HistoricalMap({
       const layer = L.geoJSON(geoJsonData, {
         pane: "territoriesPane",
         style: (feature) => {
+          // Cited territories render as interactive "attested extent" outlines on
+          // top of the full-extent empire fills, so they drive the inspector
+          // without doubling the color underneath.
           const t = feature?.properties as TerritoryPeriodRecord;
           const colors = POLITY_COLORS[t.polityId] || DEFAULT_STYLE;
           const isSelected = t.id === selectedTerritoryId || (Boolean(selectedPolityId) && t.polityId === selectedPolityId);
-          const hasSelection = Boolean(selectedTerritoryId || selectedPolityId);
 
-          // Dim unselected territories when an empire/territory is actively selected
-          const effectiveBaseOpacity = hasSelection
-            ? isSelected
-              ? Math.min(0.85, territoryOpacity + 0.25)
-              : 0.12
-            : territoryOpacity;
-
-          let fillOpacity = effectiveBaseOpacity;
-          let strokeDash: string | undefined = undefined;
-
+          let strokeDash: string | undefined = "1, 4";
           if (t.controlType === "vassal_state" || t.controlType === "tributary") {
-            fillOpacity = effectiveBaseOpacity * 0.65;
             strokeDash = "2, 4";
           } else if (t.controlType === "disputed" || t.confidence === "approximate") {
             strokeDash = "5, 5";
@@ -487,9 +656,9 @@ export function HistoricalMap({
 
           return {
             fillColor: colors.fill,
-            color: isSelected ? "#DC2626" : (hasSelection && !isSelected ? "#94A3B8" : colors.stroke),
-            weight: isSelected ? 3.5 : (t.controlType === "direct" ? 1.75 : 1.25),
-            fillOpacity,
+            color: isSelected ? "#DC2626" : colors.stroke,
+            weight: isSelected ? 3 : 1.4,
+            fillOpacity: isSelected ? 0.3 : 0,
             dashArray: isSelected ? undefined : strokeDash,
           };
         },
@@ -519,24 +688,15 @@ export function HistoricalMap({
             },
             mouseover: (e) => {
               const target = e.target;
-              target.setStyle({ fillOpacity: Math.min(0.9, territoryOpacity + 0.3), weight: 2.75 });
+              target.setStyle({ fillOpacity: 0.28, weight: 2.5 });
             },
             mouseout: (e) => {
               const target = e.target;
               const isSelected = t.id === selectedTerritoryId;
-              const hasSelection = Boolean(selectedTerritoryId);
               const colors = POLITY_COLORS[t.polityId] || DEFAULT_STYLE;
-              const effectiveBaseOpacity = hasSelection
-                ? isSelected
-                  ? Math.min(0.85, territoryOpacity + 0.25)
-                  : 0.12
-                : territoryOpacity;
 
-              let fillOpacity = effectiveBaseOpacity;
-              let strokeDash: string | undefined = undefined;
-
+              let strokeDash: string | undefined = "1, 4";
               if (t.controlType === "vassal_state" || t.controlType === "tributary") {
-                fillOpacity = effectiveBaseOpacity * 0.65;
                 strokeDash = "2, 4";
               } else if (t.controlType === "disputed" || t.confidence === "approximate") {
                 strokeDash = "5, 5";
@@ -545,9 +705,9 @@ export function HistoricalMap({
               }
 
               target.setStyle({
-                fillOpacity,
-                weight: isSelected ? 3.5 : (t.controlType === "direct" ? 1.75 : 1.25),
-                color: isSelected ? "#DC2626" : (hasSelection && !isSelected ? "#94A3B8" : colors.stroke),
+                fillOpacity: isSelected ? 0.3 : 0,
+                weight: isSelected ? 3 : 1.4,
+                color: isSelected ? "#DC2626" : colors.stroke,
                 dashArray: isSelected ? undefined : strokeDash,
               });
             },
@@ -1064,10 +1224,14 @@ export function HistoricalMap({
   }, [mapInstance]);
 
   const handleResetHeartland = useCallback(() => {
-    if (mapInstance) {
+    if (!mapInstance) return;
+    const bounds = computeTerritoryBounds(territories);
+    if (bounds) {
+      mapInstance.flyToBounds(bounds, { padding: [48, 48], maxZoom: 6, duration: 1.1 });
+    } else {
       mapInstance.flyTo([28.0, 38.0], 4, { duration: 1.25 });
     }
-  }, [mapInstance]);
+  }, [mapInstance, territories]);
 
   const handleSelectRegion = useCallback(
     (region: HistoricalRegion) => {
