@@ -8,7 +8,7 @@ export default function HomePage() {
       <section className="text-center max-w-3xl mx-auto space-y-3">
         <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-medium bg-archival-surface border border-archival-border text-archival-gold">
           <Calendar className="w-3.5 h-3.5" aria-hidden="true" />
-          <span>MVP Period: 7th – 10th Centuries CE (632 – 1000 CE)</span>
+          <span>Featured Era · 7th – 10th Centuries CE (632 – 1000 CE)</span>
         </div>
         <h1 className="text-3xl sm:text-5xl font-serif font-bold text-archival-ink tracking-tight">
           Islamic History Atlas

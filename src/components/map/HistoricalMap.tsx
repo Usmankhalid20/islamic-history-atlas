@@ -11,6 +11,7 @@ import type { HistoricalDiscrepancy } from "@/lib/data/discrepanciesSeed";
 import type { HistoricalCity } from "@/lib/data/historicalCitiesSeed";
 import { HISTORICAL_CITIES } from "@/lib/data/historicalCitiesSeed";
 import { getBattleById } from "@/lib/data/historicalBattlesSeed";
+import { initialPolities } from "@/lib/data/historicalSeed";
 import { MapControls, HISTORICAL_REGIONS, HistoricalRegion, BasemapStyle } from "./MapControls";
 import { MapLegend } from "./MapLegend";
 import { MapLayerControl } from "./MapLayerControl";
@@ -84,6 +85,54 @@ export const POLITY_COLORS: Record<string, { fill: string; stroke: string }> = {
 };
 
 const DEFAULT_STYLE = { fill: "#64748B", stroke: "#475569" };
+
+// Lookup: polityId -> short empire name for on-map territorial labels.
+const POLITY_NAME_LOOKUP: Record<string, string> = Object.fromEntries(
+  initialPolities.map((p) => [p.id, (p.canonicalName || "").replace(/\s*\(.*?\)\s*/g, "").trim()])
+);
+
+function empireLabel(polityId: string): string {
+  return POLITY_NAME_LOOKUP[polityId] || "";
+}
+
+/**
+ * Computes the geographic bounds [[minLat,minLng],[maxLat,maxLng]] covering a set
+ * of territory polygons (GeoJSON coordinates are [lng, lat]). Returns null if empty.
+ */
+function computeTerritoryBounds(
+  territories: TerritoryPeriodRecord[]
+): [[number, number], [number, number]] | null {
+  let minLat = Infinity;
+  let minLng = Infinity;
+  let maxLat = -Infinity;
+  let maxLng = -Infinity;
+
+  const visitRing = (ring: unknown) => {
+    if (!Array.isArray(ring)) return;
+    for (const pt of ring) {
+      if (Array.isArray(pt) && typeof pt[0] === "number" && typeof pt[1] === "number") {
+        const [lng, lat] = pt as [number, number];
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+        if (lng < minLng) minLng = lng;
+        if (lng > maxLng) maxLng = lng;
+      } else {
+        visitRing(pt);
+      }
+    }
+  };
+
+  for (const t of territories) {
+    const geom = t.geometryGeojson as { type?: string; coordinates?: unknown };
+    if (geom && geom.coordinates) visitRing(geom.coordinates);
+  }
+
+  if (minLat === Infinity) return null;
+  return [
+    [minLat, minLng],
+    [maxLat, maxLng],
+  ];
+}
 
 const BASEMAP_CONFIGS: Record<
   BasemapStyle,
@@ -260,6 +309,8 @@ export function HistoricalMap({
 
   // Layer groups refs
   const geoJsonLayerRef = useRef<LeafletGeoJSON | null>(null);
+  const territoryLabelsRef = useRef<LayerGroup | null>(null);
+  const fittedSignatureRef = useRef<string>("");
   const eventsLayerRef = useRef<LayerGroup | null>(null);
   const routesLayerRef = useRef<LayerGroup | null>(null);
   const monumentsLayerRef = useRef<LayerGroup | null>(null);
@@ -445,8 +496,15 @@ export function HistoricalMap({
         map.removeLayer(geoJsonLayerRef.current);
         geoJsonLayerRef.current = null;
       }
+      if (territoryLabelsRef.current) {
+        map.removeLayer(territoryLabelsRef.current);
+        territoryLabelsRef.current = null;
+      }
 
       if (!showTerritories || territories.length === 0) return;
+
+      // Collects permanent empire-name label markers produced per feature.
+      const labelMarkers: any[] = [];
 
       const geoJsonData = {
         type: "FeatureCollection" as const,
@@ -495,6 +553,25 @@ export function HistoricalMap({
         },
         onEachFeature: (feature, featureLayer) => {
           const t = feature.properties as TerritoryPeriodRecord;
+
+          // Permanent on-map empire label at the polygon centroid, added as an
+          // independent marker so each territory reads as a named imperial
+          // domain while the polygon keeps its own hover tooltip + popup.
+          const label = empireLabel(t.polityId);
+          if (label && typeof (featureLayer as any).getBounds === "function") {
+            const center = (featureLayer as any).getBounds().getCenter();
+            const colors = POLITY_COLORS[t.polityId] || DEFAULT_STYLE;
+            const labelMarker = L.marker(center, {
+              pane: "labelsPane",
+              interactive: false,
+              icon: L.divIcon({
+                className: "territory-empire-label",
+                html: `<span style="--empire-ink:${colors.stroke}">${label}</span>`,
+                iconSize: [0, 0],
+              }),
+            });
+            labelMarkers.push(labelMarker);
+          }
 
           featureLayer.bindTooltip(
             `<strong>${t.regionName}</strong><br/>${t.controlType.replace("_", " ")} control (${t.validFromYear}–${t.validToYear} CE)`,
@@ -557,6 +634,33 @@ export function HistoricalMap({
 
       layer.addTo(map);
       geoJsonLayerRef.current = layer;
+
+      if (labelMarkers.length > 0) {
+        const labelGroup = L.layerGroup(labelMarkers);
+        labelGroup.addTo(map);
+        territoryLabelsRef.current = labelGroup;
+      }
+
+      // Auto-frame the map on the active empire(s) whenever the set of
+      // territories actually changes (e.g. crossing into a new era), so the
+      // domain fills the viewport instead of floating in a world map. We key
+      // on the territory-id signature to avoid re-framing on selection,
+      // opacity, or year steps that keep the same territories.
+      const signature = territories
+        .map((t) => t.id)
+        .sort()
+        .join("|");
+      if (signature !== fittedSignatureRef.current) {
+        const bounds = computeTerritoryBounds(territories);
+        if (bounds) {
+          map.flyToBounds(bounds, {
+            padding: [48, 48],
+            maxZoom: 6,
+            duration: 0.75,
+          });
+        }
+        fittedSignatureRef.current = signature;
+      }
     }
 
     updateLayers();
@@ -1064,10 +1168,14 @@ export function HistoricalMap({
   }, [mapInstance]);
 
   const handleResetHeartland = useCallback(() => {
-    if (mapInstance) {
+    if (!mapInstance) return;
+    const bounds = computeTerritoryBounds(territories);
+    if (bounds) {
+      mapInstance.flyToBounds(bounds, { padding: [48, 48], maxZoom: 6, duration: 1.1 });
+    } else {
       mapInstance.flyTo([28.0, 38.0], 4, { duration: 1.25 });
     }
-  }, [mapInstance]);
+  }, [mapInstance, territories]);
 
   const handleSelectRegion = useCallback(
     (region: HistoricalRegion) => {
